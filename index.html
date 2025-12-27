@@ -1,121 +1,90 @@
-// assembly/index.ts
-// Minimalne jądro OS w WebAssembly – wersja poprawiona i działająca
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="UTF-8" />
+<title>WASM Kernel – VGA Emulator</title>
+<style>
+  body {
+    background: black;
+    color: white;
+    font-family: monospace;
+  }
+  canvas {
+    image-rendering: pixelated;
+    border: 2px solid #444;
+  }
+</style>
+</head>
 
-const VGA_BUFFER: usize = 0xB8000;
-const VGA_WIDTH: u32 = 80;
-const VGA_HEIGHT: u32 = 25;
+<body>
+<h3>Minimalne jądro OS – WebAssembly</h3>
+<canvas id="screen" width="640" height="400"></canvas>
 
-// Zmienne globalne zamiast static w funkcji
-let helloCounter: u32 = 0;
+<script type="module">
+const CHAR_W = 8
+const CHAR_H = 16
+const VGA_BASE = 0xB8000
 
-// === Konsola tekstowa ===
-function clearScreen(): void {
-  for (let i: u32 = 0; i < VGA_WIDTH * VGA_HEIGHT * 2; i += 2) {
-    store<u8>(VGA_BUFFER + i, 32);        // spacja
-    store<u8>(VGA_BUFFER + i + 1, 0x07);  // szary na czarnym
+const canvas = document.getElementById("screen")
+const ctx = canvas.getContext("2d")
+ctx.font = "16px monospace"
+ctx.textBaseline = "top"
+
+// ====== PAMIĘĆ WASM (MUSI BYĆ W ENV!) ======
+const memory = new WebAssembly.Memory({
+  initial: 10,
+  maximum: 256
+})
+
+// ====== IMPORTY DLA ASSEMBLYSCRIPT ======
+const imports = {
+  env: {
+    memory,
+
+    abort(msg, file, line, col) {
+      console.error("WASM abort", msg, file, line, col)
+    },
+
+    "Date.now": () => Date.now()
   }
 }
 
-function print(str: string): void {
-  for (let i = 0; i < str.length; i++) {
-    const c = str.charCodeAt(i);
-    if (c == 10) { // \n
-      putc('\r');
-      putc('\n');
-      continue;
+// ====== ŁADOWANIE WASM ======
+const wasm = await WebAssembly.instantiateStreaming(
+  fetch("build/release.wasm"),
+  imports
+)
+
+const {
+  kernel_init,
+  kernel_main_loop
+} = wasm.instance.exports
+
+kernel_init()
+
+const { VGA_BUFFER, VGA_WIDTH, VGA_HEIGHT } = wasm.instance.exports;
+
+const mem = new Uint8Array(memory.buffer);
+
+function draw() {
+  ctx.fillStyle = "black";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  for (let y = 0; y < VGA_HEIGHT; y++) {
+    for (let x = 0; x < VGA_WIDTH; x++) {
+      const offset = Number(VGA_BUFFER) + (y * VGA_WIDTH + x) * 2;
+      const char = mem[offset];
+      if (char > 32) ctx.fillText(String.fromCharCode(char), x * CHAR_W, y * CHAR_H);
     }
-    putc(c as u8);
   }
 }
 
-// Prosta funkcja wypisująca jeden znak (z obsługą przewijania)
-function putc(c: u8): void {
-  static let cursorX: u32 = 0;
-  static let cursorY: u32 = 0;
 
-  if (c == '\r' as u8) {
-    cursorX = 0;
-    return;
-  }
-  if (c == '\n' as u8) {
-    cursorX = 0;
-    cursorY++;
-  } else {
-    const offset = (cursorY * VGA_WIDTH + cursorX) << 1; // *2
-    store<u8>(VGA_BUFFER + offset, c);
-    store<u8>(VGA_BUFFER + offset + 1, 0x0F); // biały tekst
-    cursorX++;
-    if (cursorX >= VGA_WIDTH) {
-      cursorX = 0;
-      cursorY++;
-    }
-  }
+setInterval(() => {
+  kernel_main_loop()
+  draw()
+}, 200)
+</script>
 
-  // Przewijanie ekranu
-  if (cursorY >= VGA_HEIGHT) {
-    memory.copy(
-      VGA_BUFFER,
-      VGA_BUFFER + VGA_WIDTH * 2,
-      (VGA_HEIGHT - 1) * VGA_WIDTH * 2
-    );
-    cursorY = VGA_HEIGHT - 1;
-    // Wyczyść ostatni wiersz
-    for (let x: u32 = 0; x < VGA_WIDTH; x++) {
-      const offset = (cursorY * VGA_WIDTH + x) << 1;
-      store<u8>(VGA_BUFFER + offset, 32);
-      store<u8>(VGA_BUFFER + offset + 1, 0x07);
-    }
-    cursorX = 0;
-  }
-}
-
-// === Syscall ===
-export function __syscall(id: u32, a: u32, b: u32, _: u32): u32 {
-  if (id == 1) {
-    // sys_write: a = ptr, b = len
-    const str = String.UTF8.decodeUnsafe(a as usize, b as i32);
-    print(str);
-    return 0;
-  }
-  if (id == 42) {
-    print("\nJądro zakończyło działanie (sys_exit)\n");
-    while (true) {} // nie da się naprawdę wyjść z WASM
-  }
-  return 0xDEADBEEF;
-}
-
-// === Zadania ===
-function taskHello(): void {
-  helloCounter++;
-  print("Witaj z jądra WASM! Licznik: " + helloCounter.toString() + "\n");
-}
-
-function taskTime(): void {
-  print("Czas: " + Date.now().toString() + " ms\n");
-}
-
-// === Inicjalizacja i główna pętla ===
-export function kernel_init(): void {
-  clearScreen();
-  print(`
-╔═══════════════════════════════════════╗
-║   Minimalne jądro OS w WebAssembly    ║
-║         TypeScript → WASM             ║
-╚═══════════════════════════════════════╝
-
-Start systemu... OK
-Witaj w jądrze!
-
-`);
-}
-
-export function kernel_tick(): void {
-  // Prosty round-robin co wywołanie
-  taskHello();
-  if (helloCounter % 50 == 0) {
-    taskTime();
-  }
-}
-
-// Eksport pamięci – niezbędny dla JS
-export const memory = new WebAssembly.Memory({ initial: 10, maximum: 256 });
+</body>
+</html>
